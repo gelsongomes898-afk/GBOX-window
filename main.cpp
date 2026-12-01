@@ -3,7 +3,10 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <urlmon.h>
 #include <tlhelp32.h>
+#include <atomic>
 #include <vector>
 #include <string>
 #include <fstream>
@@ -29,9 +32,11 @@ enum ActionId {
     ACT_NONE = 0, ACT_TAB, ACT_LAUNCH_APP, ACT_ADD_APP, ACT_OPEN_PROFILE,
     ACT_TOGGLE_FAV, ACT_MODAL_CANCEL, ACT_MODAL_SAVE, ACT_MODAL_REMOVE,
     ACT_MODAL_MODE, ACT_MODAL_PRIO, ACT_MODAL_FPS, ACT_MODAL_MINIMIZE,
-    ACT_PERF_MODE, ACT_OPTIMIZE_RAM, ACT_FILE_CLICK, ACT_FILE_UP,
-    ACT_FILE_DRIVE_C, ACT_FILE_DRIVE_D, ACT_FILE_REFRESH, ACT_DEV_PROFILE,
-    ACT_LAUNCH_LAST, ACT_CONT_PROFILE, ACT_HUD_TOGGLE
+    ACT_MODAL_PIN, ACT_MODAL_DESKTOP, ACT_PERF_MODE, ACT_OPTIMIZE_RAM,
+    ACT_FILE_CLICK, ACT_FILE_UP, ACT_FILE_DRIVE_C, ACT_FILE_DRIVE_D,
+    ACT_FILE_REFRESH, ACT_DEV_PROFILE, ACT_LAUNCH_LAST, ACT_CONT_PROFILE,
+    ACT_HUD_TOGGLE, ACT_STORE_DL_INPUT, ACT_STORE_DL_ITEM, ACT_STORE_WEB,
+    ACT_CREATE_GBOX_SHORTCUT
 };
 
 struct HitBox { RECT rc; int action; int param; };
@@ -44,6 +49,14 @@ struct AppEntry {
     int priority = 0;
     int fpsTarget = 60;
     bool minimizeOnLaunch = false;
+    bool pinnedHome = true;
+};
+
+struct StoreItem {
+    std::string name;
+    std::string desc;
+    std::string url;
+    std::string localPath;
 };
 
 struct FileItem { std::string name; bool isDir; unsigned long long sizeBytes; };
@@ -61,7 +74,7 @@ struct SysInfoCache {
     int batteryPct = -1;
 };
 
-static HWND g_hwnd = NULL, g_hSearch = NULL;
+static HWND g_hwnd = NULL, g_hSearch = NULL, g_hUrlEdit = NULL;
 static HBRUSH g_hSearchBrush = NULL;
 static HFONT g_fTitle = NULL, g_fBold = NULL, g_fNorm = NULL, g_fSmall = NULL;
 static int g_tab = 0;
@@ -71,6 +84,7 @@ static const char* TAB_NAMES[9] = {
 };
 static std::vector<HitBox> g_hits;
 static std::vector<AppEntry> g_apps;
+static std::vector<StoreItem> g_store;
 static std::string g_searchQuery, g_exeDir;
 static SysInfoCache g_sys;
 static HANDLE g_runningProc = NULL;
@@ -84,6 +98,11 @@ static std::string g_ramStatusMsg = "";
 static bool g_hudShowBar = true, g_hudAutoPriority = true, g_hudMinimize = false;
 static std::string g_curDir = "C:\\";
 static std::vector<FileItem> g_files;
+
+static std::atomic<bool> g_dlActive(false);
+static std::atomic<int> g_dlPct(0);
+static std::atomic<unsigned long> g_dlBytes(0);
+static std::string g_dlUrl, g_dlDest, g_dlName, g_dlStatus = "Cole um link direto (.exe) ou escolha abaixo.";
 
 static std::string ToLowerStr(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
@@ -102,16 +121,16 @@ static std::string DirNameOf(const std::string& path) {
     size_t p = path.find_last_of("\\/");
     return (p == std::string::npos) ? "." : path.substr(0, p);
 }
-
 static void SaveApps() {
     std::ofstream out(g_exeDir + "\\gbox_apps.txt");
     if (!out.is_open()) return;
     for (const auto& a : g_apps) {
         out << a.name << "|" << a.path << "|" << (a.favorite ? 1 : 0) << "|"
             << a.mode << "|" << a.priority << "|" << a.fpsTarget << "|"
-            << (a.minimizeOnLaunch ? 1 : 0) << "\n";
+            << (a.minimizeOnLaunch ? 1 : 0) << "|" << (a.pinnedHome ? 1 : 0) << "\n";
     }
 }
+
 static void LoadApps() {
     g_apps.clear();
     std::ifstream in(g_exeDir + "\\gbox_apps.txt");
@@ -119,30 +138,142 @@ static void LoadApps() {
         std::string line;
         while (std::getline(in, line)) {
             if (line.empty()) continue;
-            std::stringstream ss(line);
-            std::string seg;
-            std::vector<std::string> parts;
+            std::stringstream ss(line); std::string seg; std::vector<std::string> parts;
             while (std::getline(ss, seg, '|')) parts.push_back(seg);
             if (parts.size() >= 2) {
-                AppEntry e;
-                e.name = parts[0]; e.path = parts[1];
+                AppEntry e; e.name = parts[0]; e.path = parts[1];
                 if (parts.size() > 2) e.favorite = (std::stoi(parts[2]) != 0);
                 if (parts.size() > 3) e.mode = std::stoi(parts[3]);
                 if (parts.size() > 4) e.priority = std::stoi(parts[4]);
                 if (parts.size() > 5) e.fpsTarget = std::stoi(parts[5]);
                 if (parts.size() > 6) e.minimizeOnLaunch = (std::stoi(parts[6]) != 0);
+                if (parts.size() > 7) e.pinnedHome = (std::stoi(parts[7]) != 0);
                 g_apps.push_back(e);
             }
         }
     }
     if (g_apps.empty()) {
-        g_apps.push_back({ "Bloco de Notas", "C:\\Windows\\System32\\notepad.exe", true, 0, 0, 60, false });
-        g_apps.push_back({ "Prompt CMD", "C:\\Windows\\System32\\cmd.exe", false, 0, 0, 60, false });
-        g_apps.push_back({ "Explorador", "C:\\Windows\\explorer.exe", false, 0, 0, 60, false });
+        g_apps.push_back({ "Bloco de Notas", "C:\\Windows\\System32\\notepad.exe", true, 0, 0, 60, false, true });
+        g_apps.push_back({ "Prompt CMD", "C:\\Windows\\System32\\cmd.exe", false, 0, 0, 60, false, true });
         SaveApps();
     }
 }
 
+static void SaveStore() {
+    std::ofstream out(g_exeDir + "\\gbox_store.txt");
+    if (!out.is_open()) return;
+    for (const auto& s : g_store) {
+        out << s.name << "|" << s.desc << "|" << s.url << "|" << s.localPath << "\n";
+    }
+}
+
+static void LoadStore() {
+    g_store.clear();
+    std::ifstream in(g_exeDir + "\\gbox_store.txt");
+    if (in.is_open()) {
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            std::stringstream ss(line); std::string seg; std::vector<std::string> parts;
+            while (std::getline(ss, seg, '|')) parts.push_back(seg);
+            if (parts.size() >= 3) {
+                StoreItem s; s.name = parts[0]; s.desc = parts[1]; s.url = parts[2];
+                if (parts.size() > 3) s.localPath = parts[3];
+                g_store.push_back(s);
+            }
+        }
+    }
+}
+
+static void CreateDesktopShortcut(const std::string& targetPath, const std::string& shortcutName) {
+    char desk[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathA(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk))) {
+        MessageBoxA(g_hwnd, "Nao foi possivel achar a pasta Desktop.", "GBOX", MB_OK | MB_ICONERROR);
+        return;
+    }
+    std::string lnkPath = std::string(desk) + "\\" + shortcutName + ".lnk";
+    std::string workDir = DirNameOf(targetPath);
+
+    CoInitialize(NULL);
+    bool ok = false;
+    IShellLinkA* psl = NULL;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLinkA, (void**)&psl))) {
+        psl->SetPath(targetPath.c_str());
+        psl->SetWorkingDirectory(workDir.c_str());
+        psl->SetDescription("Atalho criado pelo GBOX Windows");
+        IPersistFile* ppf = NULL;
+        if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (void**)&ppf))) {
+            wchar_t wLnk[MAX_PATH] = {};
+            MultiByteToWideChar(CP_ACP, 0, lnkPath.c_str(), -1, wLnk, MAX_PATH);
+            if (SUCCEEDED(ppf->Save(wLnk, TRUE))) ok = true;
+            ppf->Release();
+        }
+        psl->Release();
+    }
+    CoUninitialize();
+
+    if (ok) MessageBoxA(g_hwnd, ("Atalho criado na Area de Trabalho:\n" + shortcutName + ".lnk").c_str(), "GBOX", MB_OK | MB_ICONINFORMATION);
+    else MessageBoxA(g_hwnd, "Falha ao criar atalho no Desktop.", "GBOX", MB_OK | MB_ICONERROR);
+}
+
+class DlCallback : public IBindStatusCallback {
+public:
+    STDMETHOD(QueryInterface)(REFIID riid, void** ppv) {
+        if (riid == IID_IUnknown || riid == IID_IBindStatusCallback) { *ppv = this; return S_OK; }
+        *ppv = NULL; return E_NOINTERFACE;
+    }
+    STDMETHOD_(ULONG, AddRef)() { return 1; }
+    STDMETHOD_(ULONG, Release)() { return 1; }
+    STDMETHOD(OnStartBinding)(DWORD, IBinding*) { return S_OK; }
+    STDMETHOD(GetPriority)(LONG*) { return E_NOTIMPL; }
+    STDMETHOD(OnLowResource)(DWORD) { return E_NOTIMPL; }
+    STDMETHOD(OnProgress)(ULONG ulProg, ULONG ulMax, ULONG, LPCWSTR) {
+        g_dlPct = (ulMax > 0) ? (int)((ulProg * 100ULL) / ulMax) : -1;
+        g_dlBytes = ulProg;
+        return S_OK;
+    }
+    STDMETHOD(OnStopBinding)(HRESULT, LPCWSTR) { return S_OK; }
+    STDMETHOD(GetBindInfo)(DWORD*, BINDINFO*) { return E_NOTIMPL; }
+    STDMETHOD(OnDataAvailable)(DWORD, DWORD, FORMATETC*, STGMEDIUM*) { return E_NOTIMPL; }
+    STDMETHOD(OnObjectAvailable)(REFIID, IUnknown*) { return E_NOTIMPL; }
+};
+
+static DWORD WINAPI DownloadThreadProc(LPVOID) {
+    CoInitialize(NULL);
+    DlCallback cb;
+    HRESULT hr = URLDownloadToFileA(NULL, g_dlUrl.c_str(), g_dlDest.c_str(), 0, &cb);
+    CoUninitialize();
+    PostMessageA(g_hwnd, WM_APP + 1, (WPARAM)hr, 0);
+    return 0;
+}
+
+static void StartDownload(const std::string& url, const std::string& customName) {
+    if (g_dlActive) return;
+    if (url.find("http://") != 0 && url.find("https://") != 0) {
+        g_dlStatus = "Link invalido! Precisa comecar com http:// ou https://";
+        return;
+    }
+    std::string gamesDir = g_sys.hasD ? "D:\\GBOX_Games" : (g_exeDir + "\\GBOX_Games");
+    CreateDirectoryA(gamesDir.c_str(), NULL);
+
+    std::string fname = customName;
+    if (fname.empty()) {
+        size_t sl = url.find_last_of('/');
+        fname = (sl == std::string::npos) ? "app_baixado.exe" : url.substr(sl + 1);
+        size_t q = fname.find('?');
+        if (q != std::string::npos) fname = fname.substr(0, q);
+        if (fname.empty()) fname = "app_baixado.exe";
+    }
+    if (ToLowerStr(fname).find(".exe") == std::string::npos) fname += ".exe";
+
+    g_dlUrl = url;
+    g_dlDest = gamesDir + "\\" + fname;
+    g_dlName = BaseNameNoExt(fname);
+    g_dlPct = 0; g_dlBytes = 0; g_dlActive = true;
+    g_dlStatus = "Iniciando download de " + g_dlName + "...";
+    HANDLE hT = CreateThread(NULL, 0, DownloadThreadProc, NULL, 0, NULL);
+    if (hT) CloseHandle(hT);
+}
 static void RefreshDynamicStats() {
     MEMORYSTATUSEX ms = {}; ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
@@ -156,8 +287,7 @@ static void RefreshDynamicStats() {
         g_sys.batteryPct = (sps.BatteryFlag == 128 || sps.BatteryLifePercent == 255) ? -1 : (int)sps.BatteryLifePercent;
     }
     if (g_runningProc != NULL && WaitForSingleObject(g_runningProc, 0) != WAIT_TIMEOUT) {
-        CloseHandle(g_runningProc);
-        g_runningProc = NULL;
+        CloseHandle(g_runningProc); g_runningProc = NULL;
         g_runningName = "Nenhum jogo em execucao";
     }
 }
@@ -169,8 +299,7 @@ static void DetectStaticHardware() {
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
         char buf[256] = {}; DWORD sz = sizeof(buf);
         if (RegQueryValueExA(hKey, "ProcessorNameString", NULL, NULL, (LPBYTE)buf, &sz) == ERROR_SUCCESS) {
-            std::string s = buf;
-            size_t first = s.find_first_not_of(' ');
+            std::string s = buf; size_t first = s.find_first_not_of(' ');
             if (first != std::string::npos) g_sys.cpuName = s.substr(first);
         }
         RegCloseKey(hKey);
@@ -277,17 +406,27 @@ static void DrawTxt(HDC hdc, const char* txt, RECT rc, HFONT f, COLORREF col, UI
     DrawTextA(hdc, txt, -1, &rc, fmt | DT_END_ELLIPSIS);
 }
 static void UpdateControlsLayout() {
-    if (!g_hSearch || !g_hwnd) return;
+    if (!g_hwnd) return;
     RECT rc; GetClientRect(g_hwnd, &rc);
     int w = rc.right, sideW = 74;
-    if (!g_modalOpen && (g_tab == 0 || g_tab == 1)) {
-        int sx = (g_tab == 0) ? 160 : 28;
-        int sw = std::max(180, w - sideW - sx - 160);
-        int sy = (g_tab == 0) ? 74 : 114;
-        MoveWindow(g_hSearch, sx, sy, sw, 26, TRUE);
-        ShowWindow(g_hSearch, SW_SHOW);
-    } else {
-        ShowWindow(g_hSearch, SW_HIDE);
+    if (g_hSearch) {
+        if (!g_modalOpen && (g_tab == 0 || g_tab == 1)) {
+            int sx = (g_tab == 0) ? 160 : 28;
+            int sw = std::max(180, w - sideW - sx - 160);
+            int sy = (g_tab == 0) ? 74 : 114;
+            MoveWindow(g_hSearch, sx, sy, sw, 26, TRUE);
+            ShowWindow(g_hSearch, SW_SHOW);
+        } else {
+            ShowWindow(g_hSearch, SW_HIDE);
+        }
+    }
+    if (g_hUrlEdit) {
+        if (!g_modalOpen && g_tab == 9) {
+            MoveWindow(g_hUrlEdit, 32, 118, std::max(200, w - sideW - 210), 28, TRUE);
+            ShowWindow(g_hUrlEdit, SW_SHOW);
+        } else {
+            ShowWindow(g_hUrlEdit, SW_HIDE);
+        }
     }
 }
 
@@ -300,7 +439,7 @@ static void DrawUI(HDC hdc, int w, int h) {
     int contentW = w - sideW, contentH = h - topH - botH;
 
     HBRUSH barBr = CreateSolidBrush(COL_BAR);
-    RECT topRc = { 0, 0, w, topH }; FillRect(hdc, &topRc, barBr);
+    FillRect(hdc, &RECT{ 0, 0, w, topH }, barBr);
 
     RECT logoBox = { 14, 12, 42, 40 };
     FillRoundRect(hdc, logoBox, 8, COL_PURPLE, COL_PURPLE);
@@ -316,18 +455,18 @@ static void DrawUI(HDC hdc, int w, int h) {
         AddHit(tRc, ACT_TAB, i);
     }
 
-    RECT sideRc = { contentW, topH, w, h - botH }; FillRect(hdc, &sideRc, barBr);
-    const char* sideLabels[5] = { "Inicio", "Apps", "Cont.", "Arq.", "Desemp." };
-    int sideTabs[5] = { 0, 1, 2, 4, 5 };
-    for (int i = 0; i < 5; i++) {
-        RECT sRc = { contentW + 8, topH + 14 + i * 64, w - 8, topH + 66 + i * 64 };
+    FillRect(hdc, &RECT{ contentW, topH, w, h - botH }, barBr);
+    const char* sideLabels[6] = { "Inicio", "Apps", "Loja", "Cont.", "Arq.", "Desemp." };
+    int sideTabs[6] = { 0, 1, 9, 2, 4, 5 };
+    for (int i = 0; i < 6; i++) {
+        RECT sRc = { contentW + 8, topH + 12 + i * 56, w - 8, topH + 58 + i * 56 };
         bool act = (g_tab == sideTabs[i]);
         FillRoundRect(hdc, sRc, 10, act ? COL_CARD_ALT : COL_CARD, act ? COL_PURPLE : COL_BORDER);
         DrawTxt(hdc, sideLabels[i], sRc, g_fSmall, act ? COL_TEXT : COL_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         AddHit(sRc, ACT_TAB, sideTabs[i]);
     }
 
-    RECT botRc = { 0, h - botH, w, h }; FillRect(hdc, &botRc, barBr); DeleteObject(barBr);
+    FillRect(hdc, &RECT{ 0, h - botH, w, h }, barBr); DeleteObject(barBr);
 
     RECT startBtn = { 14, h - botH + 7, 94, h - 7 };
     FillRoundRect(hdc, startBtn, 8, COL_CARD_ALT, COL_PURPLE);
@@ -350,7 +489,24 @@ static void DrawUI(HDC hdc, int w, int h) {
         FillRoundRect(hdc, { 150, cy + 2, contentW - 150, cy + 36 }, 14, COL_CARD, COL_BORDER);
 
         int cardW = 112, cardH = 112, gap = 16, cols = std::max(1, (cw + gap) / (cardW + gap)), idxDraw = 0, startY = cy + 60;
+        auto drawFixedCard = [&](const char* ic, const char* nm, COLORREF bg, int act, int prm) {
+            int r = idxDraw / cols, c = idxDraw % cols, x = cx + c * (cardW + gap), y = startY + r * (cardH + gap);
+            if (y + cardH <= topH + contentH - 20) {
+                RECT cRc = { x, y, x + cardW, y + cardH };
+                FillRoundRect(hdc, cRc, 14, COL_CARD, COL_BORDER);
+                RECT iRc = { x + 32, y + 16, x + 80, y + 64 };
+                FillRoundRect(hdc, iRc, 12, bg, COL_PURPLE);
+                DrawTxt(hdc, ic, iRc, g_fBold, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTxt(hdc, nm, { x + 8, y + 72, x + cardW - 8, y + 102 }, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                AddHit(cRc, act, prm);
+                idxDraw++;
+            }
+        };
+        drawFixedCard("LOJA", "GBOX Store", COL_BLUE, ACT_TAB, 9);
+        drawFixedCard("CFG", "Ajustes", COL_CARD_ALT, ACT_TAB, 5);
+
         for (int i = 0; i < (int)g_apps.size(); i++) {
+            if (!g_apps[i].pinnedHome) continue;
             if (!qLow.empty() && ToLowerStr(g_apps[i].name).find(qLow) == std::string::npos) continue;
             int r = idxDraw / cols, c = idxDraw % cols, x = cx + c * (cardW + gap), y = startY + r * (cardH + gap);
             if (y + cardH > topH + contentH - 20) break;
@@ -450,10 +606,14 @@ else if (g_tab == 2) {
             DrawTxt(hdc, vals[i] ? "ON" : "OFF", sw, g_fBold, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             AddHit(rBox, ACT_HUD_TOGGLE, i);
         }
-        FillRoundRect(hdc, { cx, cy + 235, contentW - 24, cy + 365 }, 12, COL_CARD, COL_BORDER);
-        DrawTxt(hdc, "Mapeamento Padrao PC / Winlator", { cx + 16, cy + 245, cx + 400, cy + 270 }, g_fBold, COL_PURPLE);
-        DrawTxt(hdc, "Movimento: W A S D | Mira: Mouse | Tiro: Clique Esq. | Agachar: C | Recarregar: R", { cx + 16, cy + 280, contentW - 40, cy + 310 }, g_fSmall, COL_TEXT);
-        DrawTxt(hdc, "Dica: No Winlator, use 'Input Controls' para mapear botoes na tela para teclado/mouse.", { cx + 16, cy + 315, contentW - 40, cy + 345 }, g_fSmall, COL_MUTED);
+        RECT scBtn = { cx, cy + 232, contentW - 24, cy + 278 };
+        FillRoundRect(hdc, scBtn, 10, COL_PURPLE_DARK, COL_PURPLE);
+        DrawTxt(hdc, "Criar Atalho do GBOX na Area de Trabalho (Desktop)", scBtn, g_fBold, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        AddHit(scBtn, ACT_CREATE_GBOX_SHORTCUT, 0);
+
+        FillRoundRect(hdc, { cx, cy + 294, contentW - 24, cy + 382 }, 12, COL_CARD, COL_BORDER);
+        DrawTxt(hdc, "Mapeamento Padrao PC / Winlator", { cx + 16, cy + 304, cx + 400, cy + 328 }, g_fBold, COL_PURPLE);
+        DrawTxt(hdc, "Movimento: W A S D | Mira: Mouse | Tiro: Clique Esq. | Agachar: C | Recarregar: R", { cx + 16, cy + 334, contentW - 40, cy + 364 }, g_fSmall, COL_TEXT);
     }
     else if (g_tab == 4) {
         DrawTxt(hdc, "Gerenciador de Arquivos & Executaveis", { cx, cy, cx + 450, cy + 30 }, g_fTitle, COL_TEXT);
@@ -554,45 +714,99 @@ else if (g_tab == 7) {
             DrawTxt(hdc, vals[i].c_str(), { dRc.left + 44, dRc.top + 28, dRc.right - 16, dRc.top + 50 }, g_fSmall, COL_MUTED);
         }
     }
+    else if (g_tab == 9) {
+        DrawTxt(hdc, "GBOX Store - Baixar Jogos & Apps (.exe)", { cx, cy, cx + 520, cy + 30 }, g_fTitle, COL_TEXT);
+        FillRoundRect(hdc, { cx, cy + 42, contentW - 190, cy + 80 }, 10, COL_CARD, COL_BORDER);
+        RECT dlBtn = { contentW - 178, cy + 42, contentW - 24, cy + 80 };
+        FillRoundRect(hdc, dlBtn, 10, g_dlActive ? COL_CARD_ALT : COL_PURPLE, COL_PURPLE);
+        DrawTxt(hdc, g_dlActive ? "Baixando..." : "Baixar EXE", dlBtn, g_fBold, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        AddHit(dlBtn, ACT_STORE_DL_INPUT, 0);
+
+        std::string st = g_dlStatus;
+        if (g_dlActive) {
+            char pbuf[96];
+            if (g_dlPct >= 0) sprintf(pbuf, "Baixando %s... %d%% (%lu KB)", g_dlName.c_str(), (int)g_dlPct, (unsigned long)(g_dlBytes / 1024));
+            else sprintf(pbuf, "Baixando %s... %lu KB", g_dlName.c_str(), (unsigned long)(g_dlBytes / 1024));
+            st = pbuf;
+        }
+        DrawTxt(hdc, st.c_str(), { cx, cy + 88, contentW - 24, cy + 114 }, g_fSmall, g_dlActive ? COL_BLUE : COL_GREEN);
+
+        DrawTxt(hdc, "Lojas na Web (abre no navegador):", { cx, cy + 124, cx + 320, cy + 148 }, g_fBold, COL_TEXT);
+        const char* webNames[3] = { "Play Store (Web)", "Itch.io (Jogos PC Gratis)", "Microsoft Store / PC" };
+        int bw = (cw - 24) / 3;
+        for (int i = 0; i < 3; i++) {
+            RECT wRc = { cx + i * (bw + 12), cy + 154, cx + i * (bw + 12) + bw, cy + 196 };
+            FillRoundRect(hdc, wRc, 10, COL_CARD_ALT, COL_BLUE);
+            DrawTxt(hdc, webNames[i], wRc, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            AddHit(wRc, ACT_STORE_WEB, i);
+        }
+
+        DrawTxt(hdc, "Historico de Downloads da Loja:", { cx, cy + 214, cx + 320, cy + 238 }, g_fBold, COL_TEXT);
+        int sy = cy + 246;
+        if (g_store.empty()) {
+            DrawTxt(hdc, "Nenhum item baixado ainda. Cole um link https://.../jogo.exe acima e toque em Baixar EXE.", { cx, sy, contentW - 24, sy + 28 }, g_fSmall, COL_MUTED);
+        } else {
+            for (int i = 0; i < (int)g_store.size() && sy + i * 44 + 38 < topH + contentH; i++) {
+                RECT sRc = { cx, sy + i * 44, contentW - 24, sy + i * 44 + 38 };
+                FillRoundRect(hdc, sRc, 8, COL_CARD, COL_BORDER);
+                DrawTxt(hdc, g_store[i].name.c_str(), { sRc.left + 12, sRc.top, sRc.left + 220, sRc.bottom }, g_fBold, COL_TEXT);
+                DrawTxt(hdc, g_store[i].url.c_str(), { sRc.left + 226, sRc.top, sRc.right - 110, sRc.bottom }, g_fSmall, COL_MUTED);
+                RECT b = { sRc.right - 98, sRc.top + 6, sRc.right - 8, sRc.bottom - 6 };
+                FillRoundRect(hdc, b, 6, COL_PURPLE, COL_PURPLE);
+                DrawTxt(hdc, "Baixar", b, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                AddHit(b, ACT_STORE_DL_ITEM, i);
+            }
+        }
+    }
 
     if (g_modalOpen) {
         AddHit({ 0, 0, w, h }, ACT_NONE, 0);
-        int mw = 460, mh = 340, mx = (w - mw) / 2, my = (h - mh) / 2;
+        int mw = 460, mh = 376, mx = (w - mw) / 2, my = (h - mh) / 2;
         FillRoundRect(hdc, { mx, my, mx + mw, my + mh }, 16, COL_BAR, COL_PURPLE, 2);
-        DrawTxt(hdc, ("Perfil: " + g_modalDraft.name).c_str(), { mx + 20, my + 16, mx + mw - 20, my + 46 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, ("Perfil: " + g_modalDraft.name).c_str(), { mx + 20, my + 14, mx + mw - 20, my + 44 }, g_fTitle, COL_TEXT);
 
-        DrawTxt(hdc, "Meta de FPS:", { mx + 20, my + 58, mx + 160, my + 82 }, g_fSmall, COL_MUTED);
+        DrawTxt(hdc, "Meta de FPS:", { mx + 20, my + 54, mx + 160, my + 76 }, g_fSmall, COL_MUTED);
         int fpsList[4] = { 30, 60, 90, 120 };
         for (int i = 0; i < 4; i++) {
-            RECT fBtn = { mx + 20 + i * 105, my + 84, mx + 115 + i * 105, my + 114 };
+            RECT fBtn = { mx + 20 + i * 105, my + 78, mx + 115 + i * 105, my + 108 };
             FillRoundRect(hdc, fBtn, 8, (g_modalDraft.fpsTarget == fpsList[i]) ? COL_PURPLE : COL_CARD, COL_BORDER);
             char fb[16]; sprintf(fb, "%d FPS", fpsList[i]);
             DrawTxt(hdc, fb, fBtn, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             AddHit(fBtn, ACT_MODAL_FPS, fpsList[i]);
         }
 
-        DrawTxt(hdc, "Modo de Desempenho:", { mx + 20, my + 126, mx + 220, my + 148 }, g_fSmall, COL_MUTED);
+        DrawTxt(hdc, "Modo de Desempenho:", { mx + 20, my + 118, mx + 220, my + 140 }, g_fSmall, COL_MUTED);
         const char* mL[3] = { "Equilibrado", "Otimizado", "Maximo" };
         for (int i = 0; i < 3; i++) {
-            RECT mBtn = { mx + 20 + i * 140, my + 150, mx + 150 + i * 140, my + 180 };
+            RECT mBtn = { mx + 20 + i * 140, my + 142, mx + 150 + i * 140, my + 172 };
             FillRoundRect(hdc, mBtn, 8, (g_modalDraft.mode == i) ? COL_PURPLE : COL_CARD, COL_BORDER);
             DrawTxt(hdc, mL[i], mBtn, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             AddHit(mBtn, ACT_MODAL_MODE, i);
         }
 
-        DrawTxt(hdc, "Prioridade CPU:", { mx + 20, my + 192, mx + 200, my + 214 }, g_fSmall, COL_MUTED);
+        DrawTxt(hdc, "Prioridade CPU:", { mx + 20, my + 182, mx + 200, my + 204 }, g_fSmall, COL_MUTED);
         const char* pL[3] = { "Normal", "Acima", "Alta" };
         for (int i = 0; i < 3; i++) {
-            RECT pBtn = { mx + 20 + i * 140, my + 216, mx + 150 + i * 140, my + 246 };
+            RECT pBtn = { mx + 20 + i * 140, my + 206, mx + 150 + i * 140, my + 236 };
             FillRoundRect(hdc, pBtn, 8, (g_modalDraft.priority == i) ? COL_PURPLE : COL_CARD, COL_BORDER);
             DrawTxt(hdc, pL[i], pBtn, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             AddHit(pBtn, ACT_MODAL_PRIO, i);
         }
 
-        RECT minBtn = { mx + 20, my + 256, mx + mw - 20, my + 282 };
+        RECT minBtn = { mx + 20, my + 246, mx + mw - 20, my + 272 };
         FillRoundRect(hdc, minBtn, 6, COL_CARD, COL_BORDER);
         DrawTxt(hdc, g_modalDraft.minimizeOnLaunch ? "[X] Minimizar GBOX ao iniciar" : "[ ] Minimizar GBOX ao iniciar", { minBtn.left + 10, minBtn.top, minBtn.right - 10, minBtn.bottom }, g_fSmall, COL_TEXT);
         AddHit(minBtn, ACT_MODAL_MINIMIZE, 0);
+
+        RECT pinBtn = { mx + 20, my + 278, mx + 240, my + 306 };
+        FillRoundRect(hdc, pinBtn, 6, COL_CARD, COL_BORDER);
+        DrawTxt(hdc, g_modalDraft.pinnedHome ? "[X] Fixar na Tela Inicial" : "[ ] Fixar na Tela Inicial", { pinBtn.left + 10, pinBtn.top, pinBtn.right - 10, pinBtn.bottom }, g_fSmall, COL_TEXT);
+        AddHit(pinBtn, ACT_MODAL_PIN, 0);
+
+        RECT dskBtn = { mx + 248, my + 278, mx + mw - 20, my + 306 };
+        FillRoundRect(hdc, dskBtn, 6, COL_CARD_ALT, COL_BLUE);
+        DrawTxt(hdc, "Atalho Desktop", dskBtn, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        AddHit(dskBtn, ACT_MODAL_DESKTOP, 0);
 
         RECT remBtn = { mx + 20, my + mh - 46, mx + 130, my + mh - 14 };
         FillRoundRect(hdc, remBtn, 8, COL_RED, COL_RED);
@@ -643,11 +857,31 @@ static void HandleClick(int x, int y) {
                 case ACT_MODAL_PRIO: g_modalDraft.priority = p; break;
                 case ACT_MODAL_FPS: g_modalDraft.fpsTarget = p; break;
                 case ACT_MODAL_MINIMIZE: g_modalDraft.minimizeOnLaunch = !g_modalDraft.minimizeOnLaunch; break;
+                case ACT_MODAL_PIN: g_modalDraft.pinnedHome = !g_modalDraft.pinnedHome; break;
+                case ACT_MODAL_DESKTOP: CreateDesktopShortcut(g_modalDraft.path, g_modalDraft.name); break;
+                case ACT_CREATE_GBOX_SHORTCUT: {
+                    char me[MAX_PATH] = {}; GetModuleFileNameA(NULL, me, MAX_PATH);
+                    CreateDesktopShortcut(me, "GBOX - Windows");
+                    break;
+                }
                 case ACT_PERF_MODE: g_globalPerfMode = p; break;
                 case ACT_OPTIMIZE_RAM: OptimizeRamNow(); break;
                 case ACT_CONT_PROFILE: g_containerProfile = p; break;
                 case ACT_DEV_PROFILE: g_deviceProfile = p; break;
                 case ACT_HUD_TOGGLE: if (p == 0) g_hudShowBar = !g_hudShowBar; if (p == 1) g_hudAutoPriority = !g_hudAutoPriority; if (p == 2) g_hudMinimize = !g_hudMinimize; break;
+                case ACT_STORE_DL_INPUT: {
+                    char ubuf[1024] = {}; GetWindowTextA(g_hUrlEdit, ubuf, sizeof(ubuf));
+                    StartDownload(ubuf, "");
+                    break;
+                }
+                case ACT_STORE_DL_ITEM:
+                    if (p >= 0 && p < (int)g_store.size()) StartDownload(g_store[p].url, g_store[p].name);
+                    break;
+                case ACT_STORE_WEB: {
+                    const char* urls[3] = { "https://play.google.com/store/games", "https://itch.io/games/free/platform-windows", "https://apps.microsoft.com" };
+                    ShellExecuteA(g_hwnd, "open", urls[p], NULL, NULL, SW_SHOWNORMAL);
+                    break;
+                }
                 case ACT_FILE_UP:
                     if (g_curDir.length() > 3) {
                         g_curDir = DirNameOf(g_curDir);
@@ -682,10 +916,32 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             g_fSmall = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
             g_hSearchBrush = CreateSolidBrush(COL_CARD);
             g_hSearch = CreateWindowA("EDIT", "", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 160, 74, 300, 26, hwnd, (HMENU)101, NULL, NULL);
+            g_hUrlEdit = CreateWindowA("EDIT", "https://", WS_CHILD | ES_AUTOHSCROLL, 32, 118, 400, 28, hwnd, (HMENU)102, NULL, NULL);
             SendMessageA(g_hSearch, WM_SETFONT, (WPARAM)g_fNorm, TRUE);
-            SetTimer(hwnd, 1, 1000, NULL);
+            SendMessageA(g_hUrlEdit, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
+            SetTimer(hwnd, 1, 500, NULL);
             UpdateControlsLayout();
             return 0;
+        case WM_APP + 1: {
+            g_dlActive = false;
+            HRESULT hr = (HRESULT)wParam;
+            if (SUCCEEDED(hr)) {
+                g_dlStatus = "Concluido! " + g_dlName + " adicionado no Inicio e Biblioteca.";
+                bool exists = false;
+                for (auto& a : g_apps) if (a.path == g_dlDest) { exists = true; a.pinnedHome = true; }
+                if (!exists) g_apps.push_back({ g_dlName, g_dlDest, true, 0, 0, 60, false, true });
+                SaveApps();
+                bool stEx = false;
+                for (auto& s : g_store) if (s.url == g_dlUrl) { stEx = true; s.localPath = g_dlDest; }
+                if (!stEx) g_store.push_back({ g_dlName, "Download", g_dlUrl, g_dlDest });
+                SaveStore();
+            } else {
+                char eb[128]; sprintf(eb, "Erro ao baixar (0x%08lX). Confira o link ou a internet.", (unsigned long)hr);
+                g_dlStatus = eb;
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         case WM_CTLCOLOREDIT:
             SetTextColor((HDC)wParam, COL_TEXT); SetBkColor((HDC)wParam, COL_CARD);
             return (LRESULT)g_hSearchBrush;
@@ -727,7 +983,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_exeDir = DirNameOf(exePath);
     DetectStaticHardware();
     if (g_sys.hasD) g_curDir = "D:\\";
-    LoadApps(); LoadDirectory(g_curDir);
+    LoadApps(); LoadStore(); LoadDirectory(g_curDir);
 
     WNDCLASSA wc = {}; wc.lpfnWndProc = WindowProc; wc.hInstance = hInstance;
     wc.lpszClassName = "GBOXWinClass"; wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
