@@ -1,0 +1,28 @@
+name: Build GBOX Windows
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v4
+
+      - name: Configurar compilador Windows
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compilar GBOX.exe
+        run: |
+          mkdir dist
+          cl /nologo /EHsc /MT /O2 main.cpp user32.lib gdi32.lib /Fe:dist\GBOX.exe /link /SUBSYSTEM:WINDOWS
+
+      - name: Disponibilizar GBOX.exe para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: GBOX-windows
+          path: dist/GBOX.exe
