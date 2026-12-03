@@ -18,14 +18,15 @@
 
 struct GTheme {
     const char* name;
-    COLORREF bg, bar, card, cardAlt, border, accent, accentDark;
+    COLORREF bg, bar, card, cardAlt, border, accent, accentDark, bgText, bgMuted;
 };
 
-static GTheme g_themes[4] = {
-    { "Roxo Cyber",   RGB(11,13,22), RGB(16,19,32), RGB(23,27,45), RGB(30,35,58), RGB(48,55,86), RGB(147,51,234), RGB(76,29,149) },
-    { "Azul Console", RGB(9,15,26),  RGB(13,22,38), RGB(20,32,54), RGB(28,44,72), RGB(45,68,105), RGB(37,99,235),  RGB(30,58,138) },
-    { "Verde Gamer",  RGB(8,18,13),  RGB(12,26,18), RGB(18,38,27), RGB(24,52,37), RGB(40,82,58),  RGB(22,163,74),  RGB(20,83,45) },
-    { "Vermelho Pro", RGB(20,10,14), RGB(30,14,20), RGB(44,20,28), RGB(58,26,38), RGB(88,42,58),  RGB(220,38,38),  RGB(127,29,29) }
+static GTheme g_themes[5] = {
+    { "Win11 Clean",  RGB(228,232,240), RGB(24,28,40),  RGB(32,37,54), RGB(44,50,72), RGB(72,82,112), RGB(59,130,246), RGB(37,99,235),  RGB(24,28,40),   RGB(92,100,120) },
+    { "Roxo Cyber",   RGB(11,13,22),    RGB(16,19,32),  RGB(23,27,45), RGB(30,35,58), RGB(48,55,86),  RGB(147,51,234), RGB(76,29,149),  RGB(245,247,255), RGB(156,163,175) },
+    { "Azul Console", RGB(9,15,26),     RGB(13,22,38),  RGB(20,32,54), RGB(28,44,72), RGB(45,68,105), RGB(37,99,235),  RGB(30,58,138),  RGB(245,247,255), RGB(156,163,175) },
+    { "Verde Gamer",  RGB(8,18,13),     RGB(12,26,18),  RGB(18,38,27), RGB(24,52,37), RGB(40,82,58),  RGB(22,163,74),  RGB(20,83,45),   RGB(245,247,255), RGB(156,163,175) },
+    { "Vermelho Pro", RGB(20,10,14),    RGB(30,14,20),  RGB(44,20,28), RGB(58,26,38), RGB(88,42,58),  RGB(220,38,38),  RGB(127,29,29),  RGB(245,247,255), RGB(156,163,175) }
 };
 static int g_themeIdx = 0;
 
@@ -36,6 +37,8 @@ static int g_themeIdx = 0;
 #define COL_BORDER      (g_themes[g_themeIdx].border)
 #define COL_PURPLE      (g_themes[g_themeIdx].accent)
 #define COL_PURPLE_DARK (g_themes[g_themeIdx].accentDark)
+#define COL_BG_TEXT     (g_themes[g_themeIdx].bgText)
+#define COL_BG_MUTED    (g_themes[g_themeIdx].bgMuted)
 
 static const COLORREF COL_BLUE  = RGB(59, 130, 246);
 static const COLORREF COL_GREEN = RGB(34, 197, 94);
@@ -53,7 +56,7 @@ enum ActionId {
     ACT_STORE_DL_INPUT, ACT_STORE_DL_ITEM, ACT_STORE_WEB, ACT_CREATE_GBOX_SHORTCUT,
     ACT_TOGGLE_FULLSCREEN, ACT_EXIT_APP, ACT_TOGGLE_START, ACT_CLOSE_START,
     ACT_OPEN_CALC, ACT_CLOSE_CALC, ACT_CALC_BTN, ACT_OPEN_NOTES,
-    ACT_CLOSE_NOTES, ACT_SAVE_NOTES, ACT_SET_THEME
+    ACT_CLOSE_NOTES, ACT_SAVE_NOTES, ACT_SET_THEME, ACT_NEXT_THEME
 };
 
 struct HitBox { RECT rc; int action; int param; };
@@ -413,6 +416,22 @@ static void DrawTxt(HDC hdc, const char* txt, RECT rc, HFONT f, COLORREF col, UI
     DrawTextA(hdc, txt, -1, &rc, fmt | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
+static void DrawWin11Wallpaper(HDC hdc, int x0, int y0, int w, int h) {
+    int horY = y0 + (int)(h * 0.65);
+    HBRUSH lake = CreateSolidBrush(RGB(204, 210, 224));
+    FillRect(hdc, &RECT{ x0, horY, x0 + w, y0 + h }, lake);
+    DeleteObject(lake);
+
+    int cx = x0 + w / 2, gy = horY + 12;
+    HBRUSH gate = CreateSolidBrush(RGB(42, 46, 56));
+    FillRect(hdc, &RECT{ cx - 86, gy - 110, cx + 86, gy - 98 }, gate);
+    FillRect(hdc, &RECT{ cx - 72, gy - 84,  cx + 72, gy - 75 }, gate);
+    FillRect(hdc, &RECT{ cx - 54, gy - 98,  cx - 42, gy }, gate);
+    FillRect(hdc, &RECT{ cx + 42, gy - 98,  cx + 54, gy }, gate);
+    FillRect(hdc, &RECT{ cx - 5,  gy - 98,  cx + 5,  gy - 84 }, gate);
+    DeleteObject(gate);
+}
+
 static void ToggleFullscreen() {
     if (!g_hwnd) return;
     DWORD style = GetWindowLongA(g_hwnd, GWL_STYLE);
@@ -448,9 +467,7 @@ static void CalcPress(int code) {
         else if (g_calcOp == '/') g_calcAcc = (cur != 0.0) ? (g_calcAcc / cur) : 0.0;
         char buf[64]; sprintf(buf, "%.8g", g_calcAcc);
         g_calcDisp = buf;
-    } else {
-        g_calcAcc = cur;
-    }
+    } else g_calcAcc = cur;
     g_calcNewEntry = true;
     if (code == 10) g_calcOp = '+';
     else if (code == 11) g_calcOp = '-';
@@ -493,8 +510,10 @@ static void DrawUI(HDC hdc, int w, int h) {
     HBRUSH bgBr = CreateSolidBrush(COL_BG);
     RECT full = { 0, 0, w, h }; FillRect(hdc, &full, bgBr); DeleteObject(bgBr);
 
-    const int topH = 54, botH = 42, sideW = 74;
+    const int topH = 54, botH = 44, sideW = 74;
     int contentW = w - sideW, contentH = h - topH - botH;
+
+    if (g_themeIdx == 0 && g_tab == 0) DrawWin11Wallpaper(hdc, 0, topH, contentW, contentH);
 
     HBRUSH barBr = CreateSolidBrush(COL_BAR);
     FillRect(hdc, &RECT{ 0, 0, w, topH }, barBr);
@@ -504,8 +523,8 @@ static void DrawUI(HDC hdc, int w, int h) {
     DrawTxt(hdc, "G", logoBox, g_fBold, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DrawTxt(hdc, "GBOX OS", { 48, 12, 126, 40 }, g_fBold, COL_TEXT);
 
-    int tx = 130, rightBtnsW = 128;
-    int tabW = std::min(100, std::max(64, (w - tx - rightBtnsW) / 9));
+    int tx = 130, rightBtnsW = 196;
+    int tabW = std::min(92, std::max(60, (w - tx - rightBtnsW) / 9));
     for (int i = 0; i < 9; i++) {
         RECT tRc = { tx + i * tabW, 11, tx + (i + 1) * tabW - 4, 42 };
         bool active = (g_tab == i);
@@ -513,6 +532,11 @@ static void DrawUI(HDC hdc, int w, int h) {
         DrawTxt(hdc, TAB_NAMES[i], tRc, active ? g_fBold : g_fSmall, active ? COL_TEXT : COL_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         AddHit(tRc, ACT_TAB, i);
     }
+
+    RECT thBtn = { w - 190, 12, w - 128, 40 };
+    FillRoundRect(hdc, thBtn, 8, COL_CARD, COL_BORDER);
+    DrawTxt(hdc, "Tema", thBtn, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    AddHit(thBtn, ACT_NEXT_THEME, 0);
 
     RECT fsBtn = { w - 122, 12, w - 44, 40 };
     FillRoundRect(hdc, fsBtn, 8, g_fullscreen ? COL_PURPLE : COL_CARD, COL_BORDER);
@@ -535,38 +559,50 @@ static void DrawUI(HDC hdc, int w, int h) {
         AddHit(sRc, ACT_TAB, sideTabs[i]);
     }
 
+    // Barra Inferior (estilo Win11 com Dock centralizado)
     FillRect(hdc, &RECT{ 0, h - botH, w, h }, barBr); DeleteObject(barBr);
 
     RECT startBtn = { 14, h - botH + 7, 102, h - 7 };
     FillRoundRect(hdc, startBtn, 8, g_startMenuOpen ? COL_PURPLE : COL_CARD_ALT, COL_PURPLE);
     DrawTxt(hdc, "Iniciar", startBtn, g_fBold, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     AddHit(startBtn, ACT_TOGGLE_START, 0);
-    DrawTxt(hdc, g_runningName.c_str(), { 116, h - botH, w - 340, h }, g_fSmall, g_runningProc ? COL_GREEN : COL_MUTED);
+
+    const char* dNames[5] = { "Ini", "Loja", "Arq", "Calc", "Nota" };
+    int dActs[5] = { ACT_TAB, ACT_TAB, ACT_TAB, ACT_OPEN_CALC, ACT_OPEN_NOTES };
+    int dPrms[5] = { 0, 9, 4, 0, 0 };
+    int dockW = 5 * 52, dockX = (w - dockW) / 2;
+    for (int i = 0; i < 5; i++) {
+        RECT dRc = { dockX + i * 52, h - botH + 6, dockX + i * 52 + 46, h - 6 };
+        bool isCur = (dActs[i] == ACT_TAB && g_tab == dPrms[i]);
+        FillRoundRect(hdc, dRc, 8, isCur ? COL_PURPLE_DARK : COL_CARD, isCur ? COL_PURPLE : COL_BORDER);
+        DrawTxt(hdc, dNames[i], dRc, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        AddHit(dRc, dActs[i], dPrms[i]);
+    }
 
     time_t now = time(NULL); tm* tmv = localtime(&now);
     char metrics[128];
     if (g_sys.batteryPct >= 0) sprintf(metrics, "RAM %lu%% | Bat %d%% | %02d:%02d", g_sys.memLoad, g_sys.batteryPct, tmv->tm_hour, tmv->tm_min);
-    else sprintf(metrics, "RAM %lu%% | AC PC | %02d:%02d", g_sys.memLoad, tmv->tm_hour, tmv->tm_min);
-    DrawTxt(hdc, metrics, { w - 330, h - botH, w - 16, h }, g_fSmall, COL_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    else sprintf(metrics, "RAM %lu%% | %02d:%02d", g_sys.memLoad, tmv->tm_hour, tmv->tm_min);
+    DrawTxt(hdc, metrics, { w - 220, h - botH, w - 14, h }, g_fSmall, COL_TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     int cx = 24, cy = topH + 16, cw = contentW - 48;
     std::string qLow = ToLowerStr(g_searchQuery);
 
     if (g_tab == 0) {
         char clk[16]; sprintf(clk, "%02d:%02d", tmv->tm_hour, tmv->tm_min);
-        DrawTxt(hdc, clk, { cx, cy, cx + 110, cy + 38 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, clk, { cx, cy, cx + 110, cy + 38 }, g_fTitle, COL_BG_TEXT);
         FillRoundRect(hdc, { 150, cy + 2, contentW - 150, cy + 36 }, 14, COL_CARD, COL_BORDER);
 
-        int cardW = 112, cardH = 112, gap = 16, cols = std::max(1, (cw + gap) / (cardW + gap)), idxDraw = 0, startY = cy + 60;
+        int cardW = 104, cardH = 104, gap = 14, cols = std::max(1, (cw + gap) / (cardW + gap)), idxDraw = 0, startY = cy + 60;
         auto drawFixedCard = [&](const char* ic, const char* nm, COLORREF bg, int act, int prm) {
             int r = idxDraw / cols, c = idxDraw % cols, x = cx + c * (cardW + gap), y = startY + r * (cardH + gap);
             if (y + cardH <= topH + contentH - 20) {
                 RECT cRc = { x, y, x + cardW, y + cardH };
                 FillRoundRect(hdc, cRc, 14, COL_CARD, COL_BORDER);
-                RECT iRc = { x + 32, y + 16, x + 80, y + 64 };
+                RECT iRc = { x + 28, y + 14, x + 76, y + 60 };
                 FillRoundRect(hdc, iRc, 12, bg, COL_PURPLE);
                 DrawTxt(hdc, ic, iRc, g_fBold, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                DrawTxt(hdc, nm, { x + 8, y + 72, x + cardW - 8, y + 102 }, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTxt(hdc, nm, { x + 6, y + 68, x + cardW - 6, y + 96 }, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 AddHit(cRc, act, prm); idxDraw++;
             }
         };
@@ -582,25 +618,25 @@ static void DrawUI(HDC hdc, int w, int h) {
             if (y + cardH > topH + contentH - 20) break;
             RECT cRc = { x, y, x + cardW, y + cardH };
             FillRoundRect(hdc, cRc, 14, COL_CARD, COL_BORDER);
-            RECT iconRc = { x + 32, y + 16, x + 80, y + 64 };
+            RECT iconRc = { x + 28, y + 14, x + 76, y + 60 };
             FillRoundRect(hdc, iconRc, 12, COL_PURPLE_DARK, COL_PURPLE);
             char initCh[2] = { (char)toupper((unsigned char)g_apps[i].name[0]), 0 };
             DrawTxt(hdc, initCh, iconRc, g_fTitle, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            DrawTxt(hdc, g_apps[i].name.c_str(), { x + 8, y + 72, x + cardW - 8, y + 102 }, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTxt(hdc, g_apps[i].name.c_str(), { x + 6, y + 68, x + cardW - 6, y + 96 }, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             AddHit(cRc, ACT_LAUNCH_APP, i); idxDraw++;
         }
         int r = idxDraw / cols, c = idxDraw % cols, ax = cx + c * (cardW + gap), ay = startY + r * (cardH + gap);
         if (ay + cardH <= topH + contentH - 10) {
             RECT addRc = { ax, ay, ax + cardW, ay + cardH };
             FillRoundRect(hdc, addRc, 14, COL_CARD_ALT, COL_PURPLE);
-            DrawTxt(hdc, "+", { ax + 32, ay + 20, ax + 80, ay + 64 }, g_fTitle, COL_PURPLE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            DrawTxt(hdc, "Adicionar", { ax + 8, ay + 72, ax + cardW - 8, ay + 102 }, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTxt(hdc, "+", { ax + 28, ay + 16, ax + 76, ay + 60 }, g_fTitle, COL_PURPLE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTxt(hdc, "Adicionar", { ax + 6, ay + 68, ax + cardW - 6, ay + 96 }, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             AddHit(addRc, ACT_ADD_APP, 0);
         }
-        DrawTxt(hdc, "GBOX OS - CONSOLE DESKTOP", { contentW - 260, h - botH - 42, contentW - 18, h - botH - 10 }, g_fSmall, COL_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        DrawTxt(hdc, g_runningName.c_str(), { 24, h - botH - 36, 360, h - botH - 8 }, g_fSmall, COL_BG_MUTED);
     }
     else if (g_tab == 1) {
-        DrawTxt(hdc, "Biblioteca de Jogos e Aplicativos (.exe)", { cx, cy, cx + 420, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "Biblioteca de Jogos e Aplicativos (.exe)", { cx, cy, cx + 420, cy + 30 }, g_fTitle, COL_BG_TEXT);
         RECT addBtn = { contentW - 150, cy, contentW - 24, cy + 34 };
         FillRoundRect(hdc, addBtn, 10, COL_PURPLE, COL_PURPLE);
         DrawTxt(hdc, "+ Adicionar EXE", addBtn, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -632,13 +668,13 @@ static void DrawUI(HDC hdc, int w, int h) {
         }
 }
 else if (g_tab == 2) {
-        DrawTxt(hdc, "GBOX Emulation & Windows Containers", { cx, cy, cx + 500, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "GBOX Emulation & Windows Containers", { cx, cy, cx + 500, cy + 30 }, g_fTitle, COL_BG_TEXT);
         FillRoundRect(hdc, { cx, cy + 44, contentW - 24, cy + 148 }, 12, COL_CARD, COL_GREEN);
         DrawTxt(hdc, "Compatibilidade Real Detectada", { cx + 16, cy + 54, contentW - 40, cy + 78 }, g_fBold, COL_GREEN);
         char hwLine[256]; sprintf(hwLine, "CPU: %s (%d nucleos) | GPU: %s", g_sys.cpuName.c_str(), g_sys.cpuCores, g_sys.gpuName.c_str());
         DrawTxt(hdc, hwLine, { cx + 16, cy + 82, contentW - 40, cy + 106 }, g_fSmall, COL_TEXT);
         DrawTxt(hdc, ("Runtime Atual: " + g_sys.runtimeName).c_str(), { cx + 16, cy + 110, contentW - 40, cy + 136 }, g_fSmall, COL_BLUE);
-        DrawTxt(hdc, "Ambiente de Execucao Padrao:", { cx, cy + 168, cx + 320, cy + 194 }, g_fBold, COL_TEXT);
+        DrawTxt(hdc, "Ambiente de Execucao Padrao:", { cx, cy + 168, cx + 320, cy + 194 }, g_fBold, COL_BG_TEXT);
         const char* cNames[3] = { "Container Padrao (Equilibrado)", "Container Gamer (Alta Prioridade)", "Container Compatibilidade (Seguro)" };
         for (int i = 0; i < 3; i++) {
             RECT rBox = { cx, cy + 204 + i * 54, contentW - 24, cy + 248 + i * 54 };
@@ -649,7 +685,7 @@ else if (g_tab == 2) {
         }
     }
     else if (g_tab == 3) {
-        DrawTxt(hdc, "Ajustes, Temas e Controles (GBOX OS)", { cx, cy, cx + 520, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "Ajustes, Temas e Controles (GBOX OS)", { cx, cy, cx + 520, cy + 30 }, g_fTitle, COL_BG_TEXT);
         const char* opts[3] = {
             "Mostrar Barra Inferior de Monitoramento",
             "Aplicar Prioridade Acima do Normal ao Abrir Jogos",
@@ -666,9 +702,9 @@ else if (g_tab == 2) {
             AddHit(rBox, ACT_HUD_TOGGLE, i);
         }
 
-        DrawTxt(hdc, "Tema Visual do Sistema:", { cx, cy + 206, cx + 300, cy + 230 }, g_fBold, COL_TEXT);
-        int tw = (cw - 36) / 4;
-        for (int i = 0; i < 4; i++) {
+        DrawTxt(hdc, "Tema Visual do Sistema:", { cx, cy + 206, cx + 300, cy + 230 }, g_fBold, COL_BG_TEXT);
+        int tw = (cw - 48) / 5;
+        for (int i = 0; i < 5; i++) {
             RECT tRc = { cx + i * (tw + 12), cy + 236, cx + i * (tw + 12) + tw, cy + 278 };
             bool sel = (g_themeIdx == i);
             FillRoundRect(hdc, tRc, 10, sel ? g_themes[i].accentDark : COL_CARD, sel ? g_themes[i].accent : COL_BORDER);
@@ -682,7 +718,7 @@ else if (g_tab == 2) {
         AddHit(scBtn, ACT_CREATE_GBOX_SHORTCUT, 0);
     }
     else if (g_tab == 4) {
-        DrawTxt(hdc, "Gerenciador de Arquivos & Executaveis", { cx, cy, cx + 450, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "Gerenciador de Arquivos & Executaveis", { cx, cy, cx + 450, cy + 30 }, g_fTitle, COL_BG_TEXT);
         RECT upBtn = { cx, cy + 40, cx + 90, cy + 72 }; FillRoundRect(hdc, upBtn, 8, COL_CARD_ALT, COL_BORDER);
         DrawTxt(hdc, ".. Voltar", upBtn, g_fSmall, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE); AddHit(upBtn, ACT_FILE_UP, 0);
         RECT cBtn = { cx + 98, cy + 40, cx + 158, cy + 72 }; FillRoundRect(hdc, cBtn, 8, COL_CARD_ALT, COL_BORDER);
@@ -699,17 +735,17 @@ else if (g_tab == 2) {
             RECT row = { cx, fy + i * 34, contentW - 24, fy + i * 34 + 30 };
             FillRoundRect(hdc, row, 6, COL_CARD, COL_BORDER);
             std::string lbl = (g_files[i].isDir ? "[PASTA] " : "  ") + g_files[i].name;
-            DrawTxt(hdc, lbl.c_str(), { row.left + 12, row.top, row.right - 120, row.bottom }, g_fSmall, g_files[i].isDir ? COL_PURPLE : COL_TEXT);
+            DrawTxt(hdc, lbl.c_str(), { row.left + 12, row.top, row.right - 120, row.bottom }, g_fSmall, g_files[i].isDir ? COL_BLUE : COL_TEXT);
             if (!g_files[i].isDir) {
                 char szBuf[32]; sprintf(szBuf, "%.1f KB", g_files[i].sizeBytes / 1024.0);
                 DrawTxt(hdc, szBuf, { row.right - 110, row.top, row.right - 12, row.bottom }, g_fSmall, COL_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             }
             AddHit(row, ACT_FILE_CLICK, i);
         }
-        if (g_files.empty()) DrawTxt(hdc, "Pasta vazia ou sem permissao.", { cx, fy + 20, cx + 300, fy + 46 }, g_fNorm, COL_MUTED);
+        if (g_files.empty()) DrawTxt(hdc, "Pasta vazia ou sem permissao.", { cx, fy + 20, cx + 300, fy + 46 }, g_fNorm, COL_BG_MUTED);
     }
     else if (g_tab == 5) {
-        DrawTxt(hdc, "Otimizacao Extrema e Memoria", { cx, cy, cx + 450, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "Otimizacao Extrema e Memoria", { cx, cy, cx + 450, cy + 30 }, g_fTitle, COL_BG_TEXT);
         const char* modes[3] = { "Modo Equilibrado", "Otimizacao Profunda", "Desempenho Maximo" };
         int bw = (cw - 24) / 3;
         for (int i = 0; i < 3; i++) {
@@ -727,13 +763,13 @@ else if (g_tab == 2) {
         FillRoundRect(hdc, { cx, cy + 172, contentW - 24, cy + 286 }, 12, COL_CARD, COL_BORDER);
         char ramTxt[128]; sprintf(ramTxt, "Uso Real de RAM: %lu%% (%.2f GB / %.2f GB)", g_sys.memLoad, g_sys.usedRamGB, g_sys.totalRamGB);
         DrawTxt(hdc, ramTxt, { cx + 16, cy + 184, contentW - 40, cy + 212 }, g_fBold, COL_TEXT);
-        RECT barBg = { cx + 16, cy + 222, contentW - 40, cy + 244 }; FillRoundRect(hdc, barBg, 8, COL_BG, COL_BORDER);
+        RECT barBg = { cx + 16, cy + 222, contentW - 40, cy + 244 }; FillRoundRect(hdc, barBg, 8, COL_BAR, COL_BORDER);
         int fillW = (int)((barBg.right - barBg.left) * (g_sys.memLoad / 100.0));
         if (fillW > 8) FillRoundRect(hdc, { barBg.left, barBg.top, barBg.left + fillW, barBg.bottom }, 8, COL_PURPLE, COL_PURPLE);
         if (!g_ramStatusMsg.empty()) DrawTxt(hdc, g_ramStatusMsg.c_str(), { cx + 16, cy + 252, contentW - 40, cy + 278 }, g_fSmall, COL_GREEN);
     }
     else if (g_tab == 6) {
-        DrawTxt(hdc, "GPU e Configuracoes de Tela (Hardware Real)", { cx, cy, cx + 520, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "GPU e Configuracoes de Tela (Hardware Real)", { cx, cy, cx + 520, cy + 30 }, g_fTitle, COL_BG_TEXT);
         FillRoundRect(hdc, { cx, cy + 48, contentW - 24, cy + 240 }, 12, COL_CARD, COL_BORDER);
         DrawTxt(hdc, ("Renderizador / GPU: " + g_sys.gpuName).c_str(), { cx + 18, cy + 66, contentW - 40, cy + 94 }, g_fBold, COL_TEXT);
         char scr[128]; sprintf(scr, "Resolucao Atual da Tela: %d x %d (%d Hz)", g_sys.screenW, g_sys.screenH, g_sys.refreshHz);
@@ -742,7 +778,7 @@ else if (g_tab == 2) {
         DrawTxt(hdc, "Dica Winlator: Snapdragon/Adreno funciona melhor com Turnip + DXVK.", { cx + 18, cy + 186, contentW - 40, cy + 216 }, g_fSmall, COL_MUTED);
 }
 else if (g_tab == 7) {
-        DrawTxt(hdc, "Perfil de Dispositivo e Energia", { cx, cy, cx + 450, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "Perfil de Dispositivo e Energia", { cx, cy, cx + 450, cy + 30 }, g_fTitle, COL_BG_TEXT);
         const char* pNames[3] = { "PC Gamer (Alto FPS)", "Notebook Equilibrado", "Winlator / Portatil" };
         int pw = (cw - 24) / 3;
         for (int i = 0; i < 3; i++) {
@@ -763,7 +799,7 @@ else if (g_tab == 7) {
         DrawTxt(hdc, b3, { cx + 16, cy + 206, contentW - 40, cy + 234 }, g_fNorm, COL_GREEN);
     }
     else if (g_tab == 8) {
-        DrawTxt(hdc, "Diagnostico do Sistema", { cx, cy, cx + 400, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "Diagnostico do Sistema", { cx, cy, cx + 400, cy + 30 }, g_fTitle, COL_BG_TEXT);
         char dDisk[128];
         if (g_sys.hasD) sprintf(dDisk, "Disco C:\\ livre: %.1f GB | Disco D:\\ livre: %.1f GB", g_sys.freeC_GB, g_sys.freeD_GB);
         else sprintf(dDisk, "Disco C:\\ livre: %.1f GB", g_sys.freeC_GB);
@@ -781,7 +817,7 @@ else if (g_tab == 7) {
         }
     }
     else if (g_tab == 9) {
-        DrawTxt(hdc, "GBOX Store - Baixar Jogos & Apps (.exe)", { cx, cy, cx + 520, cy + 30 }, g_fTitle, COL_TEXT);
+        DrawTxt(hdc, "GBOX Store - Baixar Jogos & Apps (.exe)", { cx, cy, cx + 520, cy + 30 }, g_fTitle, COL_BG_TEXT);
         FillRoundRect(hdc, { cx, cy + 42, contentW - 190, cy + 80 }, 10, COL_CARD, COL_BORDER);
         RECT dlBtn = { contentW - 178, cy + 42, contentW - 24, cy + 80 };
         FillRoundRect(hdc, dlBtn, 10, g_dlActive ? COL_CARD_ALT : COL_PURPLE, COL_PURPLE);
@@ -797,7 +833,7 @@ else if (g_tab == 7) {
         }
         DrawTxt(hdc, st.c_str(), { cx, cy + 88, contentW - 24, cy + 114 }, g_fSmall, g_dlActive ? COL_BLUE : COL_GREEN);
 
-        DrawTxt(hdc, "Lojas e Jogos Oficiais (abre no navegador / PC):", { cx, cy + 124, cx + 380, cy + 148 }, g_fBold, COL_TEXT);
+        DrawTxt(hdc, "Lojas e Jogos Oficiais (abre no navegador / PC):", { cx, cy + 124, cx + 380, cy + 148 }, g_fBold, COL_BG_TEXT);
         const char* webNames[4] = { "Roblox (PC)", "Minecraft (PC)", "Itch.io Gratis", "Play Store Web" };
         int bw = (cw - 36) / 4;
         for (int i = 0; i < 4; i++) {
@@ -807,10 +843,10 @@ else if (g_tab == 7) {
             AddHit(wRc, ACT_STORE_WEB, i);
         }
 
-        DrawTxt(hdc, "Historico de Downloads da Loja:", { cx, cy + 214, cx + 320, cy + 238 }, g_fBold, COL_TEXT);
+        DrawTxt(hdc, "Historico de Downloads da Loja:", { cx, cy + 214, cx + 320, cy + 238 }, g_fBold, COL_BG_TEXT);
         int sy = cy + 246;
         if (g_store.empty()) {
-            DrawTxt(hdc, "Nenhum item baixado ainda. Cole um link https://.../jogo.exe acima e toque em Baixar EXE.", { cx, sy, contentW - 24, sy + 28 }, g_fSmall, COL_MUTED);
+            DrawTxt(hdc, "Nenhum item baixado ainda. Cole um link https://.../jogo.exe acima e toque em Baixar EXE.", { cx, sy, contentW - 24, sy + 28 }, g_fSmall, COL_BG_MUTED);
         } else {
             for (int i = 0; i < (int)g_store.size() && sy + i * 44 + 38 < topH + contentH; i++) {
                 RECT sRc = { cx, sy + i * 44, contentW - 24, sy + i * 44 + 38 };
@@ -874,7 +910,7 @@ if (g_startMenuOpen) {
         AddHit({ 0, 0, w, h }, ACT_CLOSE_START, 0);
         int sx = 14, sw = 250, sh = 310, sy = h - botH - sh - 6;
         FillRoundRect(hdc, { sx, sy, sx + sw, sy + sh }, 12, COL_BAR, COL_PURPLE, 2);
-        DrawTxt(hdc, "GBOX OS - Menu Iniciar", { sx + 14, sy + 10, sx + sw - 14, sy + 36 }, g_fBold, COL_PURPLE);
+        DrawTxt(hdc, "GBOX OS - Menu Iniciar", { sx + 14, sy + 10, sx + sw - 14, sy + 36 }, g_fBold, COL_BLUE);
 
         const char* smLbl[7] = { "GBOX Store", "Calculadora", "Notas Rapidas", "Arquivos", "Otimizar RAM", "Tela Cheia (F11)", "Sair do GBOX" };
         int smAct[7] = { ACT_TAB, ACT_OPEN_CALC, ACT_OPEN_NOTES, ACT_TAB, ACT_OPTIMIZE_RAM, ACT_TOGGLE_FULLSCREEN, ACT_EXIT_APP };
@@ -962,7 +998,11 @@ static void HandleClick(int x, int y) {
                 case ACT_CLOSE_NOTES: SaveNotesText(); g_notesOpen = false; UpdateControlsLayout(); break;
                 case ACT_SAVE_NOTES: SaveNotesText(); break;
                 case ACT_SET_THEME:
-                    g_themeIdx = p % 4;
+                    g_themeIdx = p % 5;
+                    DeleteObject(g_hSearchBrush); g_hSearchBrush = CreateSolidBrush(COL_CARD);
+                    break;
+                case ACT_NEXT_THEME:
+                    g_themeIdx = (g_themeIdx + 1) % 5;
                     DeleteObject(g_hSearchBrush); g_hSearchBrush = CreateSolidBrush(COL_CARD);
                     break;
                 case ACT_TAB: g_tab = p; if (g_tab == 4) LoadDirectory(g_curDir); UpdateControlsLayout(); break;
